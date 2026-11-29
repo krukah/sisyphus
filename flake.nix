@@ -37,12 +37,10 @@
         );
     in
     {
+      # `nix run github:krukah/sisyphus -- <command>`, or `nix profile install`.
       packages = forAllSystems (pkgs: {
         default = pkgs.callPackage ./nix/package.nix { };
       });
-
-      # `imports = [ sisyphus.darwinModules.default ];`, then `services.sisyphus`.
-      darwinModules.default = import ./nix/module.nix { inherit self; };
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {

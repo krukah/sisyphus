@@ -39,7 +39,7 @@ enum Ended {
     Later,
 }
 
-pub fn run(cfg: Config) -> Result<()> {
+pub fn run(mut cfg: Config) -> Result<()> {
     fs::create_dir_all(cfg.state_dir.join("logs"))?;
     let lock = File::create(cfg.state_dir.join("sisyphus.lock"))?;
     lock.try_lock()
@@ -55,6 +55,12 @@ pub fn run(cfg: Config) -> Result<()> {
 
     let mut failed_in_a_row = 0;
     loop {
+        // The settings and repos files are re-read every round; a broken edit
+        // keeps the last good config.
+        match Config::load() {
+            Ok(fresh) => cfg = fresh,
+            Err(e) => eprintln!("{} keeping the last good config: {e:#}", stamp()),
+        }
         if let Err(why) = sandbox::ready(&cfg) {
             eprintln!("{} waiting: {why}", stamp());
             sleep(60);
@@ -990,18 +996,14 @@ mod tests {
 
     #[test]
     fn names_files() {
-        let files = [
-            "Mccfr/Regret/Potential.lean",
-            "crates/elkan/src/bounds.rs",
-            "README.md",
-        ];
+        let files = ["Foo/Bar.lean", "crates/foo/src/bar.rs", "README.md"];
         assert_eq!(
-            named_files("Prove `x` in Mccfr/Regret/Potential.lean (hint)", &files),
-            vec!["Mccfr/Regret/Potential.lean"]
+            named_files("Prove `x` in Foo/Bar.lean (hint)", &files),
+            vec!["Foo/Bar.lean"]
         );
         assert_eq!(
-            named_files("Add tests to bounds.rs.", &files),
-            vec!["crates/elkan/src/bounds.rs"]
+            named_files("Add tests to bar.rs.", &files),
+            vec!["crates/foo/src/bar.rs"]
         );
         assert!(named_files("Add a function", &files).is_empty());
     }
