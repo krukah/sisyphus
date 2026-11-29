@@ -224,6 +224,17 @@ impl Db {
             .flatten())
     }
 
+    /// Every failure's error, oldest first.
+    pub fn errors(&self, task: i64, subtask: Option<i64>, kind: &str) -> Result<Vec<String>> {
+        let mut stmt = self.0.prepare(
+            "SELECT error FROM attempts
+             WHERE task = ?1 AND subtask IS ?2 AND kind = ?3 AND outcome = 'fail' AND error IS NOT NULL
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![task, subtask, kind], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn start_attempt(
         &self,
         task: i64,

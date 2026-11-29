@@ -203,6 +203,13 @@ pub fn run(
 
 /// pi, headless, as a brand-new process: no session, no memory of earlier
 /// attempts beyond what the prompt says. That's the context wipe.
+///
+/// pi's default system prompt (its own `<tools>` list and rules) makes
+/// qwen3-coder write tool calls out as text that Ollama doesn't parse: 2 real
+/// calls in 5 tries, against 5 in 5 with a blank one. So the system prompt is
+/// blank (an empty one means "default" to pi) and the rules are in `prompt`.
+/// Output is pi's JSON event stream, cut down to a readable log by
+/// sandbox/events.js, which ends with `SISYPHUS_TOOL_CALLS=<n>`.
 pub fn pi(
     cfg: &Config,
     ws: &Path,
@@ -213,8 +220,15 @@ pub fn pi(
     timeout: u64,
 ) -> Result<Run> {
     let mut argv = vec![
+        "bash",
+        "-c",
+        "set -o pipefail; pi \"$@\" | node /usr/local/lib/sisyphus/events.js",
         "pi",
         "-p",
+        "--mode",
+        "json",
+        "--system-prompt",
+        " ",
         "--no-session",
         "--offline",
         "--no-approve",
@@ -230,6 +244,15 @@ pub fn pi(
     }
     argv.extend(["--", prompt]);
     run(cfg, ws, name, &argv, log, timeout)
+}
+
+/// How many tools pi called, from the log's last `SISYPHUS_TOOL_CALLS=`.
+pub fn tool_calls(log: &Path) -> Option<u64> {
+    std::fs::read_to_string(log)
+        .ok()?
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("SISYPHUS_TOOL_CALLS=")?.trim().parse().ok())
 }
 
 /// `sisyphus-verify` (sandbox/verify.sh) and the Lean `sorry` count it reports.
