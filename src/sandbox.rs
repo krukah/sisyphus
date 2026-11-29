@@ -84,6 +84,34 @@ pub fn reap() {
     }
 }
 
+/// Create a build volume once, owned by the sandbox's `node` user (a new
+/// volume mounted where the image has no directory is root's).
+fn volume(cfg: &Config, name: &str) -> Result<()> {
+    if docker(&["volume", "inspect", name]) {
+        return Ok(());
+    }
+    let ok = docker(&["volume", "create", name])
+        && docker(&[
+            "run",
+            "--rm",
+            "--label",
+            LABEL,
+            "--user",
+            "root",
+            "-v",
+            &format!("{name}:/v"),
+            &cfg.image.tag,
+            "chown",
+            "node:node",
+            "/v",
+        ]);
+    if !ok {
+        docker(&["volume", "rm", name]);
+        anyhow::bail!("creating build volume {name}");
+    }
+    Ok(())
+}
+
 /// Run `argv` in a fresh sandbox, output to `log`, killed after `timeout` seconds.
 pub fn run(
     cfg: &Config,
@@ -96,7 +124,21 @@ pub fn run(
     let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     // Toolchain volumes are per image, so bumping a pin starts them fresh.
     let v = cfg.image.tag.rsplit(':').next().unwrap_or("latest");
-    let mounts = [
+    let repo = ws
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Build output lives in per-repo volumes inside the VM, not in the shared
+    // folder: Lean maps thousands of Mathlib files at once and runs OrbStack's
+    // Mac-side file server out of handles ("Too many open files"). Faster, too.
+    let builds = [
+        (format!("sisyphus-lake-{repo}"), "/work/.lake"),
+        (format!("sisyphus-target-{repo}"), "/work/target"),
+    ];
+    if builds.iter().any(|(vol, _)| volume(cfg, vol).is_err()) {
+        return Ok(Run::Infra);
+    }
+    let mut mounts = vec![
         format!("{}:/work", ws.display()),
         format!(
             "{}:/home/node/.pi/agent/models.json:ro",
@@ -106,6 +148,7 @@ pub fn run(
         format!("sisyphus-rustup-{v}:/opt/rustup"),
         format!("sisyphus-elan-{v}:/opt/elan"),
     ];
+    mounts.extend(builds.iter().map(|(vol, dst)| format!("{vol}:{dst}")));
     // Unique, so a container that outlived a crash can never block the name.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
