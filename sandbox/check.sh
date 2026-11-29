@@ -4,7 +4,10 @@
 #   Rust: clippy -D warnings and the tests of the crate the file is in.
 # `sisyphus-verify` is still the gate; this is for the inner loop.
 set -eu
-[ $# -ge 1 ] || { echo "usage: sisyphus-check <file.lean | file or dir in a crate>" >&2; exit 2; }
+[ $# -ge 1 ] || {
+  echo "usage: sisyphus-check <file.lean | file or dir in a crate>" >&2
+  exit 2
+}
 f=$1
 case "$f" in
   *.lean) exec lake env lean "$f" ;;

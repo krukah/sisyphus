@@ -181,37 +181,49 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
     let ws = workspace(cfg, repo)?;
     let name = |what: &str| format!("sisyphus-{}-{what}", task.id);
 
-    // 1. Baseline: the starting point must verify, or no attempt can pass.
+    // 1. Baseline: the starting point must verify, or no attempt can pass. If
+    // it doesn't, fixing it becomes subtask 0, ahead of the task's own plan.
     let base = match &task.base {
         Some(base) => base.clone(),
         None => {
             prepare(db, &ws, repo)?;
             let log = cfg.log(&format!("{}-baseline.log", task.id));
             let (run, sorry) = sandbox::verify(cfg, &ws, &name("baseline"), &log)?;
-            match run {
-                Run::Exited(0) => {}
+            let red = match run {
+                Run::Exited(0) => false,
                 Run::Infra => return Ok(Ended::Later),
-                _ => {
+                Run::TimedOut => {
+                    db.finish_task(task.id, "failed", Some("base verify timed out"))?;
                     let why = sandbox::tail(&log, FEEDBACK);
-                    db.finish_task(task.id, "failed", Some("base doesn't verify"))?;
-                    failed(
-                        cfg,
-                        task,
-                        "the base branch doesn't verify; fix it first",
-                        &why,
-                        None,
-                    )?;
+                    failed(cfg, task, "verifying the base branch timed out", &why, None)?;
                     return Ok(Ended::Failed);
                 }
-            }
+                Run::Exited(_) => true,
+            };
             let base = git::head(&ws)?;
             db.start_task(task.id, &base, sorry)?;
+            if red {
+                let errors = verify_errors(&fs::read_to_string(&log).unwrap_or_default());
+                eprintln!(
+                    "{} #{} base doesn't verify; fixing that first",
+                    stamp(),
+                    task.id
+                );
+                db.add_repair(
+                    task.id,
+                    &format!(
+                        "Fix the checks that already fail on the base branch (before this task)\n\n\
+                         Make `sisyphus-verify` pass with the smallest change that keeps behavior: \
+                         this is not the task itself. What fails:\n```text\n{errors}\n```"
+                    ),
+                )?;
+            }
             base
         }
     };
 
     // 2. Plan.
-    if db.subtask_count(task.id)? == 0 {
+    if db.planned_count(task.id)? == 0 {
         loop {
             if db.attempts(task.id, None, "plan")? >= cfg.max_attempts {
                 let why = db.last_error(task.id, None, "plan")?.unwrap_or_default();
@@ -248,7 +260,7 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
     let mut done: Vec<String> = db
         .subtasks(task.id, "done")?
         .into_iter()
-        .map(|s| s.text)
+        .map(|s| subject(&s.text))
         .collect();
     for sub in db.subtasks(task.id, "queued")? {
         let sub_base = match &sub.base {
@@ -326,7 +338,7 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
                 }
             }
         }
-        done.push(sub.text);
+        done.push(subject(&sub.text));
     }
 
     // 4. Tick it off in TASKS.md and hand the branch back to the Mac's checkout.
@@ -390,7 +402,8 @@ fn plan(
          enough to finish in one go and must leave the repository building, lint-clean and passing its tests \
          (`sorry`, `axiom`, `#[allow]`, `#[ignore]` and `todo!()` are fine as stepping stones). Every subtask is a change to the code, \
          phrased as a commit subject (\"Add `foo` with tests\"), never just reading or examining. Keep tests with \
-         the code they test. If the task is already small, return one subtask.\n\n\
+         the code they test. If the task is already small, return one subtask. Plan only what the task asks: \
+         other open work you see in the files (another `sorry`, a TODO) belongs to other tasks.\n\n\
          End your reply with exactly one line of JSON and nothing after it:\n\
          {{\"subtasks\": [\"first subtask\", \"second subtask\"]}}\n",
         task.text,
@@ -422,6 +435,31 @@ fn plan(
             )),
         },
     )
+}
+
+/// The lines of a verify log worth showing: each error with its location
+/// and a little context, at most 60 lines; or its tail if none match.
+fn verify_errors(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let mut out: Vec<&str> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        if (t.starts_with("error") && !t.starts_with("error: could not compile"))
+            || t.starts_with("FAILED")
+            || t.contains("panicked at")
+        {
+            out.extend(lines[i..lines.len().min(i + 6)].iter().copied());
+            out.push("…");
+        }
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        last_lines(log, 40)
+    } else {
+        out.join("\n")
+    }
 }
 
 /// The last failure in full, plus a line or two from each earlier one, so a
@@ -979,6 +1017,14 @@ mod tests {
             changes_only(vec!["Read it".into()], "the task"),
             vec!["the task"]
         );
+    }
+
+    #[test]
+    fn picks_errors() {
+        let log = "== cargo clippy\nwarning: x\nerror: `match` on a boolean expression\n  --> a.rs:1:2\n\
+                   error: could not compile `k`\n";
+        let e = verify_errors(log);
+        assert!(e.contains("boolean") && e.contains("a.rs:1:2") && !e.starts_with("warning"));
     }
 
     #[test]
