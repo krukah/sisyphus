@@ -25,8 +25,11 @@ if [ -f lakefile.lean ] || [ -f lakefile.toml ]; then
   step lake build
   # Lake replays warnings for up-to-date modules, so this counts every sorry.
   if out="$(lake build 2>&1)"; then ok=1; else ok=0; fi
-  printf '%s\n' "$out" | tail -n 300
-  echo "SISYPHUS_SORRY=$(printf '%s\n' "$out" | grep -cE "declaration uses [\`']sorry[\`']" || true)"
+  # Print it whole, minus the per-module progress lines and sorry warnings:
+  # with many modules those used to push the actual error out of the log.
+  sorry="declaration uses [\`']sorry[\`']"
+  printf '%s\n' "$out" | grep -vE "$sorry|^(✔|⚠) \[" || true
+  echo "SISYPHUS_SORRY=$(printf '%s\n' "$out" | grep -cE "$sorry" || true)"
   [ "$ok" = 1 ] || exit 1
 fi
 
