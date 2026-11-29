@@ -73,7 +73,7 @@ Needs Ollama serving `model` on 127.0.0.1:11434 and OrbStack's `docker`.
 ## Hacking on it
 
 `nix develop` for cargo, clippy and rust-analyzer. `nix fmt` formats and lints
-(the same rules as [homestead](https://github.com/krukah/homestead)'s `lint/`);
+([krukah/lint](https://github.com/krukah/lint));
 `nix flake check` builds, runs the tests and checks formatting.
 
 ## Layout
@@ -84,5 +84,4 @@ nix/package.nix    the binary
 nix/module.nix     launchd agent + /etc/sisyphus/config.json
 src/               the loop (Rust)
 sandbox/           the container image every step runs in, and its verify gate
-lint/              nix fmt / nix flake check
 ```

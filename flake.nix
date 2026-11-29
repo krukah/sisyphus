@@ -1,10 +1,20 @@
 {
   description = "sisyphus: an around-the-clock coding loop for local models";
 
-  inputs.nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.xz";
+  inputs = {
+    nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.xz";
+    lint = {
+      url = "github:krukah/lint";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      lint,
+    }:
     let
       inherit (nixpkgs) lib;
       # The agent runs on macOS; Linux builds the binary and runs the checks in CI.
@@ -41,20 +51,23 @@
             pkgs.clippy
             pkgs.nixd
             pkgs.rust-analyzer
-            (pkgs.callPackage ./lint { })
+            (lint.lib.treefmt { inherit pkgs; })
           ];
         };
       });
 
-      # `nix fmt`: format, then lint (lint/default.nix).
-      formatter = forAllSystems (pkgs: pkgs.callPackage ./lint { });
+      # `nix fmt`: format, then lint (github:krukah/lint).
+      formatter = forAllSystems (pkgs: lint.lib.treefmt { inherit pkgs; });
 
       checks = forAllSystems (pkgs: {
         # The build runs `cargo test`.
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         # The tree is already exactly what `nix fmt` would make it, lints included.
-        fmt = (pkgs.callPackage ./lint { }).check self;
-        lockfile = pkgs.callPackage ./lint/lockfile.nix { } ./flake.lock;
+        fmt = (lint.lib.treefmt { inherit pkgs; }).check self;
+        lockfile = lint.lib.lockfile {
+          inherit pkgs;
+          lockfile = ./flake.lock;
+        };
       });
     };
 }
