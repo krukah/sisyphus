@@ -209,7 +209,8 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
             let base = git::head(&ws)?;
             db.start_task(task.id, &base, sorry)?;
             if red {
-                let errors = verify_errors(&fs::read_to_string(&log).unwrap_or_default());
+                let text = fs::read_to_string(&log).unwrap_or_default();
+                let errors = lean_errors(&text, &ws).unwrap_or_else(|| verify_errors(&text));
                 eprintln!(
                     "{} #{} base doesn't verify; fixing that first",
                     stamp(),
@@ -468,6 +469,84 @@ fn verify_errors(log: &str) -> String {
     }
 }
 
+/// What a failed verify tells the model: for Lean, every error with its goal
+/// state and the source line it points at; otherwise the log's tail.
+fn feedback(vlog: &Path, ws: &Path) -> String {
+    let text = fs::read_to_string(vlog).unwrap_or_default();
+    lean_errors(&text, ws).unwrap_or_else(|| sandbox::tail(vlog, FEEDBACK))
+}
+
+/// Lean's `error: <file>.lean:<line>:<col>: <message>` blocks from a lake
+/// log, each with its goals in full and the source line it points at. `None`
+/// if there are none (a Rust failure, or lake failing before Lean ran).
+fn lean_errors(log: &str, ws: &Path) -> Option<String> {
+    const STARTS: &[&str] = &[
+        "error",
+        "warning:",
+        "info:",
+        "trace:",
+        "✔",
+        "⚠",
+        "✖",
+        "Some required",
+        "== ",
+        "SISYPHUS_",
+    ];
+    let lines: Vec<&str> = log.lines().collect();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let Some((file, line, rest)) = lean_position(lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let mut block = vec![format!("{file}:{line}:{rest}")];
+        if let Some(src) = fs::read_to_string(ws.join(&file))
+            .ok()
+            .and_then(|s| s.lines().nth(line.saturating_sub(1)).map(str::to_string))
+        {
+            block.push(format!("{line:>5} | {src}"));
+        }
+        i += 1;
+        let body = i;
+        while i < lines.len() && !STARTS.iter().any(|p| lines[i].starts_with(p)) {
+            i += 1;
+        }
+        let shown = (i - body).min(40);
+        block.extend(lines[body..body + shown].iter().map(|l| l.to_string()));
+        if i - body > shown {
+            block.push(format!("… ({} more lines)", i - body - shown));
+        }
+        blocks.push(block.join("\n"));
+    }
+    let total = blocks.len();
+    let mut out = String::new();
+    for (n, b) in blocks.iter().enumerate() {
+        if !out.is_empty() && out.len() + b.len() > FEEDBACK {
+            out.push_str(&format!("\n\n… and {} more errors", total - n));
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(b);
+    }
+    (total > 0).then_some(out)
+}
+
+/// `error: ./Foo/Bar.lean:12:4: msg` -> ("Foo/Bar.lean", 12, "4: msg").
+fn lean_position(l: &str) -> Option<(String, usize, &str)> {
+    let rest = l.strip_prefix("error: ")?;
+    let (file, rest) = rest.split_once(".lean:")?;
+    let (line, rest) = rest.split_once(':')?;
+    let line = line.parse().ok()?;
+    let mut file = file.trim_start_matches("/work/");
+    while let Some(f) = file.strip_prefix("./") {
+        file = f;
+    }
+    Some((format!("{file}.lean"), line, rest))
+}
+
 /// The last failure in full, plus a line or two from each earlier one, so a
 /// retry knows what was already tried and doesn't repeat it.
 fn history(errors: &[String]) -> Option<String> {
@@ -654,7 +733,7 @@ fn implement(
         )),
         Run::Exited(0) if unchanged => Outcome::AlreadyDone,
         Run::Exited(0) => Outcome::Pass,
-        Run::Exited(_) => Outcome::Fail(sandbox::tail(&vlog, FEEDBACK)),
+        Run::Exited(_) => Outcome::Fail(feedback(&vlog, ws)),
     })
 }
 
@@ -1019,6 +1098,41 @@ mod tests {
             changes_only(vec!["Read it".into()], "the task"),
             vec!["the task"]
         );
+    }
+
+    #[test]
+    fn lean_errors_keep_goals_and_source() {
+        // Real `lake build` output (Lean 4.35), trace line shortened.
+        let log = "== lake build\n\
+            ✖ [26/29] Building Demo.Bad (194ms)\n\
+            trace: .> LEAN_PATH=/work/.lake/build/lib/lean lean /work/Demo/Bad.lean --json\n\
+            error: Demo/Bad.lean:5:3: unknown tactic\n\
+            error: Demo/Bad.lean:3:65: unsolved goals\n\
+            x y : Nat\n\
+            h : x = y\n\
+            ⊢ x = y\n\
+            error: ././Demo/Bad.lean:10:16: unsolved goals\n\
+            case cons\n\
+            a : Nat\n\
+            ⊢ False\n\
+            Some required targets logged failures:\n\
+            - Demo.Bad\n\
+            error: build failed\n\
+            SISYPHUS_SORRY=50\n";
+        let ws = std::env::temp_dir().join(format!("sisyphus-lean-{}", std::process::id()));
+        fs::create_dir_all(ws.join("Demo")).unwrap();
+        fs::write(
+            ws.join("Demo/Bad.lean"),
+            "a\nb\ntheorem t : x := by\nd\n  omega_nat\n",
+        )
+        .unwrap();
+        let e = lean_errors(log, &ws).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+        assert!(e.starts_with("Demo/Bad.lean:5:3: unknown tactic\n    5 |   omega_nat\n"));
+        assert!(e.contains("    3 | theorem t : x := by\nx y : Nat\nh : x = y\n⊢ x = y"));
+        assert!(e.contains("Demo/Bad.lean:10:16: unsolved goals\ncase cons\na : Nat\n⊢ False"));
+        assert!(!e.contains("trace") && !e.contains("build failed") && !e.contains("Demo.Bad"));
+        assert_eq!(lean_errors("error: could not compile `x`\n", &ws), None);
     }
 
     #[test]
