@@ -37,6 +37,8 @@ RUN curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init
       | sh -s -- -y --no-modify-path --default-toolchain none
 
 COPY --chmod=755 verify.sh /usr/local/bin/sisyphus-verify
+COPY --chmod=755 check.sh /usr/local/bin/sisyphus-check
+COPY events.js /usr/local/lib/sisyphus/events.js
 
 # The crate registry and git checkouts, shared by every run (a volume).
 ENV CARGO_HOME=/cache/cargo \

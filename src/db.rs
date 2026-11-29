@@ -138,7 +138,8 @@ impl Db {
     /// Store the plan and move the task on, atomically.
     pub fn set_plan(&self, task: i64, subtasks: &[String]) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        tx.execute("DELETE FROM subtasks WHERE task = ?1", [task])?;
+        // idx 0 is a base repair (add_repair); the plan is 1..
+        tx.execute("DELETE FROM subtasks WHERE task = ?1 AND idx > 0", [task])?;
         for (i, text) in subtasks.iter().enumerate() {
             tx.execute(
                 "INSERT INTO subtasks (task, idx, text) VALUES (?1, ?2, ?3)",
@@ -151,6 +152,24 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Fix a red base before the plan: subtask 0.
+    pub fn add_repair(&self, task: i64, text: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO subtasks (task, idx, text) VALUES (?1, 0, ?2)",
+            params![task, text],
+        )?;
+        Ok(())
+    }
+
+    /// Subtasks from the plan, not counting a base repair.
+    pub fn planned_count(&self, task: i64) -> Result<i64> {
+        Ok(self.0.query_row(
+            "SELECT count(*) FROM subtasks WHERE task = ?1 AND idx > 0",
+            [task],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn subtasks(&self, task: i64, status: &str) -> Result<Vec<Subtask>> {
@@ -222,6 +241,17 @@ impl Db {
             )
             .optional()?
             .flatten())
+    }
+
+    /// Every failure's error, oldest first.
+    pub fn errors(&self, task: i64, subtask: Option<i64>, kind: &str) -> Result<Vec<String>> {
+        let mut stmt = self.0.prepare(
+            "SELECT error FROM attempts
+             WHERE task = ?1 AND subtask IS ?2 AND kind = ?3 AND outcome = 'fail' AND error IS NOT NULL
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![task, subtask, kind], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn start_attempt(

@@ -181,37 +181,49 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
     let ws = workspace(cfg, repo)?;
     let name = |what: &str| format!("sisyphus-{}-{what}", task.id);
 
-    // 1. Baseline: the starting point must verify, or no attempt can pass.
+    // 1. Baseline: the starting point must verify, or no attempt can pass. If
+    // it doesn't, fixing it becomes subtask 0, ahead of the task's own plan.
     let base = match &task.base {
         Some(base) => base.clone(),
         None => {
             prepare(db, &ws, repo)?;
             let log = cfg.log(&format!("{}-baseline.log", task.id));
             let (run, sorry) = sandbox::verify(cfg, &ws, &name("baseline"), &log)?;
-            match run {
-                Run::Exited(0) => {}
+            let red = match run {
+                Run::Exited(0) => false,
                 Run::Infra => return Ok(Ended::Later),
-                _ => {
+                Run::TimedOut => {
+                    db.finish_task(task.id, "failed", Some("base verify timed out"))?;
                     let why = sandbox::tail(&log, FEEDBACK);
-                    db.finish_task(task.id, "failed", Some("base doesn't verify"))?;
-                    failed(
-                        cfg,
-                        task,
-                        "the base branch doesn't verify; fix it first",
-                        &why,
-                        None,
-                    )?;
+                    failed(cfg, task, "verifying the base branch timed out", &why, None)?;
                     return Ok(Ended::Failed);
                 }
-            }
+                Run::Exited(_) => true,
+            };
             let base = git::head(&ws)?;
             db.start_task(task.id, &base, sorry)?;
+            if red {
+                let errors = verify_errors(&fs::read_to_string(&log).unwrap_or_default());
+                eprintln!(
+                    "{} #{} base doesn't verify; fixing that first",
+                    stamp(),
+                    task.id
+                );
+                db.add_repair(
+                    task.id,
+                    &format!(
+                        "Fix the checks that already fail on the base branch (before this task)\n\n\
+                         Make `sisyphus-verify` pass with the smallest change that keeps behavior: \
+                         this is not the task itself. What fails:\n```text\n{errors}\n```"
+                    ),
+                )?;
+            }
             base
         }
     };
 
     // 2. Plan.
-    if db.subtask_count(task.id)? == 0 {
+    if db.planned_count(task.id)? == 0 {
         loop {
             if db.attempts(task.id, None, "plan")? >= cfg.max_attempts {
                 let why = db.last_error(task.id, None, "plan")?.unwrap_or_default();
@@ -248,7 +260,7 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
     let mut done: Vec<String> = db
         .subtasks(task.id, "done")?
         .into_iter()
-        .map(|s| s.text)
+        .map(|s| subject(&s.text))
         .collect();
     for sub in db.subtasks(task.id, "queued")? {
         let sub_base = match &sub.base {
@@ -271,7 +283,7 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
             git::reset(&ws, &sub_base)?;
             let log = cfg.log(&format!("{}-{}-{}.log", task.id, sub.idx, stamp_file()));
             let attempt = db.start_attempt(task.id, Some(sub.id), "implement", &log)?;
-            let previous = db.last_error(task.id, Some(sub.id), "implement")?;
+            let previous = history(&db.errors(task.id, Some(sub.id), "implement")?);
             let prompt =
                 implement_prompt(task, &done, &sub.text, sub.idx, total, previous.as_deref());
             let outcome = implement(
@@ -326,7 +338,7 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
                 }
             }
         }
-        done.push(sub.text);
+        done.push(subject(&sub.text));
     }
 
     // 4. Tick it off in TASKS.md and hand the branch back to the Mac's checkout.
@@ -345,8 +357,33 @@ fn plan(
     previous: Option<&str>,
     log: &Path,
 ) -> Result<Result<Vec<String>, Outcome>> {
-    let files = git(ws, &["ls-files"])?;
-    let files: Vec<&str> = files.lines().take(400).collect();
+    let all = git(ws, &["ls-files"])?;
+    let all: Vec<&str> = all.lines().collect();
+    let named = named_files(&task.text, &all);
+    // The files the task names, then their neighbours, then the rest: a big
+    // repo's listing is cut off, and the cut must not hide what matters.
+    let dirs: Vec<&str> = named
+        .iter()
+        .filter_map(|f| f.rsplit_once('/').map(|(d, _)| d))
+        .collect();
+    let mut files: Vec<&str> = named.clone();
+    files
+        .extend(all.iter().filter(|f| {
+            !named.contains(f) && dirs.iter().any(|d| f.starts_with(&format!("{d}/")))
+        }));
+    let rest: Vec<&str> = all.iter().filter(|f| !files.contains(f)).copied().collect();
+    files.extend(rest);
+    files.truncate(400);
+    // The files the task names, in full (well, the first 8000 bytes): without
+    // them the planner can only plan to go and look.
+    let sources: String = named
+        .iter()
+        .take(3)
+        .filter_map(|f| {
+            let text = git(ws, &["show", &format!("HEAD:{f}")]).ok()?;
+            Some(format!("--- {f} ---\n{}\n", trunc(&text, 8000)))
+        })
+        .collect();
     // No tools: given `read`, qwen3-coder can loop on it until the timeout
     // (~500 calls in 15 minutes, seen in testing). The docs it would read go
     // in the prompt instead; the implementer explores for itself.
@@ -360,12 +397,13 @@ fn plan(
         .collect();
     let mut prompt = format!(
         "You are planning work on a repository.\n\n\
-         Task: {}\n\nFiles:\n{}\n\n{docs}\n\
+         Task: {}\n\nFiles:\n{}\n\n{docs}\n{sources}\n\
          Split the task into 1 to {} subtasks, in order. Each must be small \
          enough to finish in one go and must leave the repository building, lint-clean and passing its tests \
          (`sorry`, `axiom`, `#[allow]`, `#[ignore]` and `todo!()` are fine as stepping stones). Every subtask is a change to the code, \
          phrased as a commit subject (\"Add `foo` with tests\"), never just reading or examining. Keep tests with \
-         the code they test. If the task is already small, return one subtask.\n\n\
+         the code they test. If the task is already small, return one subtask. Plan only what the task asks: \
+         other open work you see in the files (another `sorry`, a TODO) belongs to other tasks.\n\n\
          End your reply with exactly one line of JSON and nothing after it:\n\
          {{\"subtasks\": [\"first subtask\", \"second subtask\"]}}\n",
         task.text,
@@ -384,17 +422,116 @@ fn plan(
         Run::Exited(_) => {}
     }
     let out = fs::read_to_string(log).unwrap_or_default();
-    Ok(match last_json_subtasks(&out) {
-        Some(s) if !s.is_empty() && s.len() <= cfg.max_subtasks => Ok(s),
-        Some(s) => Err(Outcome::Fail(format!(
-            "{} subtasks; give between 1 and {}",
-            s.len(),
-            cfg.max_subtasks
-        ))),
-        None => Err(Outcome::Fail(
-            "no {\"subtasks\": [...]} JSON line at the end of the reply".into(),
-        )),
-    })
+    Ok(
+        match last_json_subtasks(&out).map(|s| changes_only(s, &task.text)) {
+            Some(s) if !s.is_empty() && s.len() <= cfg.max_subtasks => Ok(s),
+            Some(s) => Err(Outcome::Fail(format!(
+                "{} subtasks; give between 1 and {}",
+                s.len(),
+                cfg.max_subtasks
+            ))),
+            None => Err(Outcome::Fail(
+                "no {\"subtasks\": [...]} JSON line at the end of the reply".into(),
+            )),
+        },
+    )
+}
+
+/// The lines of a verify log worth showing: each error with its location
+/// and a little context, at most 60 lines; or its tail if none match.
+fn verify_errors(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let mut out: Vec<&str> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        if (t.starts_with("error") && !t.starts_with("error: could not compile"))
+            || t.starts_with("FAILED")
+            || t.contains("panicked at")
+        {
+            out.extend(lines[i..lines.len().min(i + 6)].iter().copied());
+            out.push("…");
+        }
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        last_lines(log, 40)
+    } else {
+        out.join("\n")
+    }
+}
+
+/// The last failure in full, plus a line or two from each earlier one, so a
+/// retry knows what was already tried and doesn't repeat it.
+fn history(errors: &[String]) -> Option<String> {
+    let (last, earlier) = errors.split_last()?;
+    if earlier.is_empty() {
+        return Some(last.clone());
+    }
+    let earlier: Vec<String> = earlier
+        .iter()
+        .map(|e| trunc(&last_lines(e, 4), 400))
+        .collect();
+    Some(format!(
+        "{last}\n\nEarlier attempts at this subtask failed too, with:\n- {}",
+        earlier.join("\n- ")
+    ))
+}
+
+/// Files in the repo that the task text names, by path or by file name.
+fn named_files<'a>(text: &str, files: &[&'a str]) -> Vec<&'a str> {
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || "`'\"(),;:".contains(c))
+        .map(|w| w.trim_end_matches('.'))
+        .filter(|w| w.contains('.') || w.contains('/'))
+        .collect();
+    let mut out: Vec<&str> = Vec::new();
+    for w in words {
+        let hit = files
+            .iter()
+            .find(|f| **f == w || f.ends_with(&format!("/{w}")));
+        if let Some(f) = hit.filter(|f| !out.contains(f)) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// Drop subtasks that only look ("Examine X", "Read Y"): they change nothing,
+/// so they can only end as ALREADY DONE or a failure. If nothing's left, the
+/// task itself is the one subtask.
+fn changes_only(subtasks: Vec<String>, task: &str) -> Vec<String> {
+    const LOOK: &[&str] = &[
+        "examine",
+        "read",
+        "review",
+        "understand",
+        "investigate",
+        "analyze",
+        "analyse",
+        "look",
+        "explore",
+        "inspect",
+        "study",
+        "check",
+        "identify",
+        "locate",
+        "find",
+        "research",
+    ];
+    let kept: Vec<String> = subtasks
+        .into_iter()
+        .filter(|s| {
+            let first = s.split_whitespace().next().unwrap_or("").to_lowercase();
+            !LOOK.contains(&first.trim_matches(|c: char| !c.is_alphanumeric()))
+        })
+        .collect();
+    if kept.is_empty() {
+        vec![task.to_string()]
+    } else {
+        kept
+    }
 }
 
 /// The last `{"subtasks": [...]}` object in the output.
@@ -436,10 +573,16 @@ fn implement_prompt(
         "You are working unattended in a sandbox on the repository in the current directory. Nobody can answer \
          questions: make the change, check it, and stop.\n\n\
          Overall task: {}\n\nAlready done (committed):\n{done}\n\nYour subtask ({idx} of {total}): {sub}\n\n\
+         Tools: `read` shows a file, `edit` replaces exact text (each oldText must match the file exactly and \
+         uniquely; keep it short), `write` creates or rewrites a whole file, `bash` runs commands. Call the \
+         tools directly; never write a tool call out as text.\n\n\
          Rules:\n\
          - Do only this subtask.\n\
          - Leave the repository clean. Rust: `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings` \
          and `cargo test` pass. Lean: `lake build` passes. Run these yourself before you stop.\n\
+         - While you work, check one file fast with `sisyphus-check <file>`: for Lean it elaborates that file \
+         and shows its errors and unsolved goals in seconds; for Rust it runs clippy and the tests of that \
+         file's crate. Use it after every edit; run the full checks once at the end.\n\
          - Don't use git. Don't edit TASKS.md or toolchain files.\n\
          - Don't delete tests or change theorem statements; those changes are rejected automatically.\n\
          - Prefer real implementations and proofs, but `sorry`, `axiom`, `#[allow(...)]`, `#[ignore]` and `todo!()` \
@@ -482,9 +625,15 @@ fn implement(
             .unwrap_or_default()
             .contains(ALREADY_DONE)
     {
-        return Ok(Outcome::Fail(format!(
-            "you didn't change anything (if an earlier subtask already did this, say {ALREADY_DONE})"
-        )));
+        return Ok(Outcome::Fail(if sandbox::tool_calls(log) == Some(0) {
+            "you made no tool calls, so nothing changed: call `edit`, `write` and `bash` directly, \
+             don't describe the calls in text"
+                .to_string()
+        } else {
+            format!(
+                "you didn't change anything (if an earlier subtask already did this, say {ALREADY_DONE})"
+            )
+        }));
     }
     if let Some(why) = guard(&diff) {
         return Ok(Outcome::Fail(why));
@@ -781,11 +930,17 @@ fn sleep(secs: u64) {
     std::thread::sleep(Duration::from_secs(secs));
 }
 
+/// For log names: to the second, so attempts in the same minute (a quick plan
+/// retry) don't overwrite each other.
 fn stamp_file() -> String {
-    stamp()
-        .replace([' ', ':'], "-")
-        .trim_end_matches('Z')
-        .to_string()
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!(
+        "{}-{:02}",
+        stamp().replace([' ', ':'], "-").trim_end_matches('Z'),
+        secs % 60
+    )
 }
 
 #[cfg(test)]
@@ -831,6 +986,45 @@ mod tests {
                     diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n\
                     +#[allow(dead_code)]\n+#[ignore]\n+fn f() { todo!() }\n";
         assert_eq!(guard(diff), None);
+    }
+
+    #[test]
+    fn names_files() {
+        let files = [
+            "Mccfr/Regret/Potential.lean",
+            "crates/elkan/src/bounds.rs",
+            "README.md",
+        ];
+        assert_eq!(
+            named_files("Prove `x` in Mccfr/Regret/Potential.lean (hint)", &files),
+            vec!["Mccfr/Regret/Potential.lean"]
+        );
+        assert_eq!(
+            named_files("Add tests to bounds.rs.", &files),
+            vec!["crates/elkan/src/bounds.rs"]
+        );
+        assert!(named_files("Add a function", &files).is_empty());
+    }
+
+    #[test]
+    fn drops_looking() {
+        let plan = vec![
+            "Examine Foo.lean".to_string(),
+            "Prove `x` in Foo.lean".to_string(),
+        ];
+        assert_eq!(changes_only(plan, "task"), vec!["Prove `x` in Foo.lean"]);
+        assert_eq!(
+            changes_only(vec!["Read it".into()], "the task"),
+            vec!["the task"]
+        );
+    }
+
+    #[test]
+    fn picks_errors() {
+        let log = "== cargo clippy\nwarning: x\nerror: `match` on a boolean expression\n  --> a.rs:1:2\n\
+                   error: could not compile `k`\n";
+        let e = verify_errors(log);
+        assert!(e.contains("boolean") && e.contains("a.rs:1:2") && !e.starts_with("warning"));
     }
 
     #[test]
