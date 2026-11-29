@@ -1,8 +1,9 @@
-//! `sisyphus`: an unattended coding loop. See nix/module.nix.
+//! `sisyphus`: an unattended coding loop. See README.md.
 
 mod config;
 mod db;
 mod git;
+mod launchd;
 mod sandbox;
 mod work;
 
@@ -10,22 +11,24 @@ use anyhow::{Context, Result};
 
 const USAGE: &str = "sisyphus: an around-the-clock coding loop
 
-  sisyphus run          work through every repo's TASKS.md, forever (launchd runs this)
+  sisyphus run          work through every repo's TASKS.md, forever
   sisyphus status       recent tasks and how far each got
   sisyphus retry <id>   queue a failed task again, from scratch
+  sisyphus install      run `sisyphus run` as a launchd agent (at login, restarted if it dies)
+  sisyphus uninstall    remove that agent
 
-Config: $SISYPHUS_CONFIG, else /etc/sisyphus/config.json (written by the nix-darwin module).";
+Repos: ~/.config/sisyphus/repos.json, e.g. [{\"path\": \"/Users/me/Code/project\"}]
+Settings: ~/.config/sisyphus/config.json (optional; see README.md)
+State: ~/.local/state/sisyphus   Log: ~/Library/Logs/sisyphus.log";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
-    let load = || {
-        let path =
-            std::env::var("SISYPHUS_CONFIG").unwrap_or_else(|_| "/etc/sisyphus/config.json".into());
-        config::Config::load(&path)
-    };
+    let load = config::Config::load;
     match cmd.as_str() {
         "run" => work::run(load()?),
+        "install" => launchd::install(&load()?),
+        "uninstall" => launchd::uninstall(&load()?),
         "status" => work::status(&load()?),
         "retry" => {
             let id = args
