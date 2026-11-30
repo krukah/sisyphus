@@ -466,7 +466,10 @@ fn verify_errors(log: &str) -> String {
         }
         let start = i;
         i += 1;
-        while i < lines.len() && !lines[i].trim().is_empty() && !(error && lines[i].starts_with("error")) {
+        while i < lines.len()
+            && !lines[i].trim().is_empty()
+            && !(error && lines[i].starts_with("error"))
+        {
             i += 1;
         }
         let block = lines[start..i.min(start + 40)].join("\n");
@@ -1174,7 +1177,10 @@ mod tests {
                    warning: unused dependency `b`\n\n\
                    ---- t::f stdout ----\nthread 't::f' panicked at a.rs:3:4:\nboom\n\n";
         let e = verify_errors(log);
-        assert!(e.contains("-D clippy::manual-is-multiple-of") && e.contains("boom"), "{e}");
+        assert!(
+            e.contains("-D clippy::manual-is-multiple-of") && e.contains("boom"),
+            "{e}"
+        );
         assert!(!e.contains("unused"), "{e}");
     }
 
