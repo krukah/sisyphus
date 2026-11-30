@@ -430,7 +430,9 @@ fn plan(
     }
     let out = fs::read_to_string(log).unwrap_or_default();
     Ok(
-        match last_json_subtasks(&out).map(|s| changes_only(s, &task.text)) {
+        match last_json_subtasks(&out)
+            .map(|s| in_scope(changes_only(s, &task.text), &task.text, &sources))
+        {
             Some(s) if !s.is_empty() && s.len() <= cfg.max_subtasks => Ok(s),
             Some(s) => Err(Outcome::Fail(format!(
                 "{} subtasks; give between 1 and {}",
@@ -607,6 +609,67 @@ fn named_files<'a>(text: &str, files: &[&'a str]) -> Vec<&'a str> {
         }
     }
     out
+}
+
+/// Declarations a source file defines: the word after `theorem`, `lemma`,
+/// `def`, `fn`, `struct`, … (on the next line too, as house style puts it).
+fn declared(sources: &str) -> Vec<&str> {
+    const KEYWORDS: &[&str] = &[
+        "theorem",
+        "lemma",
+        "def",
+        "abbrev",
+        "instance",
+        "structure",
+        "inductive",
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+    ];
+    let words: Vec<&str> = words(sources).collect();
+    let mut names: Vec<&str> = words
+        .windows(2)
+        .filter(|w| KEYWORDS.contains(&w[0]) && w[1].len() > 2)
+        .map(|w| w[1])
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '\''))
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
+}
+
+/// When the task names a declaration, drop subtasks that name only *other*
+/// declarations in the same files ("Prove `potential_nonneg`" planned as that plus the next
+/// theorem down, which is its own task). Tasks that name none are left alone.
+/// If nothing's left, the task itself is the one subtask.
+fn in_scope(subtasks: Vec<String>, task: &str, sources: &str) -> Vec<String> {
+    let decls = declared(sources);
+    let mentioned = |text: &str| -> Vec<&str> {
+        let ws: Vec<&str> = words(text).collect();
+        decls.iter().copied().filter(|d| ws.contains(d)).collect()
+    };
+    let wanted = mentioned(task);
+    if wanted.is_empty() {
+        return subtasks;
+    }
+    let kept: Vec<String> = subtasks
+        .into_iter()
+        .filter(|s| {
+            let m = mentioned(s);
+            m.is_empty() || m.iter().any(|d| wanted.contains(d))
+        })
+        .collect();
+    if kept.is_empty() {
+        vec![task.to_string()]
+    } else {
+        kept
+    }
 }
 
 /// Drop subtasks that only look ("Examine X", "Read Y"): they change nothing,
@@ -1111,6 +1174,29 @@ mod tests {
             vec!["crates/foo/src/bar.rs"]
         );
         assert!(named_files("Add a function", &files).is_empty());
+    }
+
+    #[test]
+    fn drops_other_declarations() {
+        let src = "theorem\n  potential_nonneg\n    (r : W) : 0 ≤ potential r := by\n  sorry\n\
+                   -- Exercise: `Finset.single_le_sum`\ntheorem\n  posPart_mul_self_le_potential : x := sorry\n\
+                   noncomputable def\n  potential (r : W) : ℝ := r ⬝ᵥ r\n";
+        let task = "Prove `potential_nonneg` in Potential.lean";
+        let plan = vec![
+            "Prove potential_nonneg using Finset.sum_nonneg and potential".to_string(),
+            "Prove posPart_mul_self_le_potential using Finset.single_le_sum".to_string(),
+        ];
+        assert_eq!(in_scope(plan.clone(), task, src), vec![plan[0].clone()]);
+        // A task naming no declaration keeps the whole plan.
+        assert_eq!(
+            in_scope(plan.clone(), "Prove every sorry in Potential.lean", src),
+            plan
+        );
+        // Nothing in scope: the task is the one subtask.
+        assert_eq!(
+            in_scope(vec![plan[1].clone()], task, src),
+            vec![task.to_string()]
+        );
     }
 
     #[test]
