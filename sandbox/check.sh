@@ -21,6 +21,6 @@ if [ -n "$pkg" ]; then
   cargo clippy -p "$pkg" --all-targets --quiet -- -D warnings
   cargo test -p "$pkg" --quiet
 else
-  cargo clippy --all-targets --quiet -- -D warnings
+  cargo clippy --all-targets --keep-going --quiet -- -D warnings
   cargo test --quiet
 fi

@@ -444,36 +444,59 @@ fn plan(
     )
 }
 
-/// The lines of a verify log worth showing: each error with its location
-/// and a little context, at most 60 lines; or its tail if none match.
+/// The parts of a Rust verify log worth showing: each rustc error in full
+/// (message, location, source, help; up to the blank line that ends it) and
+/// each failing test's output, without the warnings that bury them, at most
+/// FEEDBACK bytes; the log's tail if none match.
 fn verify_errors(log: &str) -> String {
     let lines: Vec<&str> = log.lines().collect();
-    let mut out: Vec<&str> = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        let t = l.trim_start();
-        if (t.starts_with("error") && !t.starts_with("error: could not compile"))
-            || t.starts_with("FAILED")
-            || t.contains("panicked at")
-        {
-            out.extend(lines[i..lines.len().min(i + 6)].iter().copied());
-            out.push("…");
+    let mut blocks: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i];
+        let error = t.starts_with("error")
+            && !t.starts_with("error: could not compile")
+            && !t.starts_with("error: aborting")
+            && !t.starts_with("error: build failed")
+            && !t.starts_with("error: test failed");
+        let test = t.starts_with("---- ") || t.starts_with("thread '") || t.starts_with("FAILED");
+        if !(error || test) {
+            i += 1;
+            continue;
         }
-        if out.len() >= 60 {
+        let start = i;
+        i += 1;
+        while i < lines.len() && !lines[i].trim().is_empty() && !(error && lines[i].starts_with("error")) {
+            i += 1;
+        }
+        let block = lines[start..i.min(start + 40)].join("\n");
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    }
+    if blocks.is_empty() {
+        return last_lines(log, 40);
+    }
+    let total = blocks.len();
+    let mut out = String::new();
+    for (n, b) in blocks.iter().enumerate() {
+        if !out.is_empty() && out.len() + b.len() > FEEDBACK {
+            out.push_str(&format!("\n\n… and {} more", total - n));
             break;
         }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(b);
     }
-    if out.is_empty() {
-        last_lines(log, 40)
-    } else {
-        out.join("\n")
-    }
+    out
 }
 
 /// What a failed verify tells the model: for Lean, every error with its goal
-/// state and the source line it points at; otherwise the log's tail.
+/// state and the source line it points at; for Rust, every error in full.
 fn feedback(vlog: &Path, ws: &Path) -> String {
     let text = fs::read_to_string(vlog).unwrap_or_default();
-    lean_errors(&text, ws).unwrap_or_else(|| sandbox::tail(vlog, FEEDBACK))
+    lean_errors(&text, ws).unwrap_or_else(|| verify_errors(&text))
 }
 
 /// Lean's `error: <file>.lean:<line>:<col>: <message>` blocks from a lake
@@ -1140,7 +1163,19 @@ mod tests {
         let log = "== cargo clippy\nwarning: x\nerror: `match` on a boolean expression\n  --> a.rs:1:2\n\
                    error: could not compile `k`\n";
         let e = verify_errors(log);
-        assert!(e.contains("boolean") && e.contains("a.rs:1:2") && !e.starts_with("warning"));
+        assert!(e.contains("boolean") && e.contains("a.rs:1:2") && !e.contains("warning"));
+        assert!(!e.contains("could not compile"));
+
+        // A whole diagnostic, not its first lines; warnings in between dropped.
+        let log = "warning: unused workspace dependency `a`\n  --> Cargo.toml:1:1\n\n\
+                   error: manual implementation of `.is_multiple_of()`\n  --> p.rs:47:15\n   |\n\
+                   47 |   match x % 8 == 0 {\n   |         ^^^^^^^^^^ help: use `x.is_multiple_of(8)`\n\
+                   \x20  |\n   = note: `-D clippy::manual-is-multiple-of`\n\n\
+                   warning: unused dependency `b`\n\n\
+                   ---- t::f stdout ----\nthread 't::f' panicked at a.rs:3:4:\nboom\n\n";
+        let e = verify_errors(log);
+        assert!(e.contains("-D clippy::manual-is-multiple-of") && e.contains("boom"), "{e}");
+        assert!(!e.contains("unused"), "{e}");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 #!/bin/sh
 # The gate every subtask has to pass, run in the sandbox in /work. Exit 0 means
 # the repo builds, is lint-clean, passes its tests and (Lean) its proofs check.
-# Stops at the first failure: that's the error worth showing the model.
+# Stops at the first failing step; within a step, --keep-going reports every
+# crate's errors, so a fix doesn't just uncover the next crate's.
 # Prints SISYPHUS_SORRY=<n> for Lean: recorded for `sisyphus status`, not a gate.
 set -eu
 
@@ -9,9 +10,9 @@ step() { echo "== $*"; }
 
 if [ -f Cargo.toml ]; then
   step cargo check
-  cargo check --all-targets --quiet
+  cargo check --all-targets --keep-going --quiet
   step cargo clippy
-  cargo clippy --all-targets --quiet -- -D warnings
+  cargo clippy --all-targets --keep-going --quiet -- -D warnings
   step cargo test
   cargo test --quiet
 fi
