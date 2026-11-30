@@ -758,6 +758,9 @@ fn implement_prompt(
          - While you work, check one file fast with `sisyphus-check <file>`: for Lean it elaborates that file \
          and shows its errors and unsolved goals in seconds; for Rust it runs clippy and the tests of that \
          file's crate. Use it after every edit; run the full checks once at the end.\n\
+         - Lean, stuck on a goal: put `exact?` (or `apply?`) where the proof of that goal goes and run \
+         `sisyphus-check` on the file; it searches Mathlib and prints `Try this: ...` with a term that works. \
+         Lemma arguments are often explicit proofs, e.g. `Finset.single_le_sum (fun i _ => h i) (Finset.mem_univ x)`.\n\
          - Don't use git. Don't edit TASKS.md or toolchain files. Don't add notes, summaries or any file the \
          subtask doesn't need.\n\
          - When the checks pass, stop: reply with what you changed. Don't keep running commands to report status.\n\
