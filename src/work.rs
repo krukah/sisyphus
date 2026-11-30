@@ -781,16 +781,27 @@ fn implement(
     sub_base: &str,
     log: &Path,
 ) -> Result<Outcome> {
-    match sandbox::pi(cfg, ws, name, prompt, true, log, cfg.timeouts.implement)? {
-        Run::Infra => return Ok(Outcome::Infra),
-        Run::TimedOut => {
-            return Ok(Outcome::Fail(format!(
-                "timed out after {} min",
-                cfg.timeouts.implement / 60
-            )));
+    // A run with no tool calls at all is usually qwen3-coder writing its first
+    // call out as text (missing `<tool_call>`), seconds in. That's a misfire,
+    // not an attempt: run it again, a couple of times, before counting it.
+    for tries in 1.. {
+        match sandbox::pi(cfg, ws, name, prompt, true, log, cfg.timeouts.implement)? {
+            Run::Infra => return Ok(Outcome::Infra),
+            Run::TimedOut => {
+                return Ok(Outcome::Fail(format!(
+                    "timed out after {} min",
+                    cfg.timeouts.implement / 60
+                )));
+            }
+            Run::Exited(code) if code != 0 && !sandbox::ollama_up(cfg) => {
+                return Ok(Outcome::Infra);
+            }
+            Run::Exited(_) => {}
         }
-        Run::Exited(code) if code != 0 && !sandbox::ollama_up(cfg) => return Ok(Outcome::Infra),
-        Run::Exited(_) => {}
+        if tries >= 3 || sandbox::tool_calls(log) != Some(0) {
+            break;
+        }
+        git::reset(ws, sub_base)?;
     }
     let diff = git::staged_diff(ws, sub_base)?;
     let unchanged = diff.trim().is_empty();
