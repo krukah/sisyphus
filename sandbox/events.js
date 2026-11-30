@@ -18,6 +18,9 @@ rl.on("line", (line) => {
         console.log(`→ ${c.name} ${cut(JSON.stringify(c.arguments ?? {}), 600)}`);
       }
     }
+    if (m.stopReason === "error" || m.stopReason === "length") {
+      console.log(`✖ model ${m.stopReason}: ${m.errorMessage ?? "output cut at the token limit"}`);
+    }
   } else if (m.role === "toolResult") {
     const text = parts.filter((c) => c.type === "text").map((c) => c.text).join("\n");
     console.log(`← ${m.isError ? "error " : ""}${cut(text.trim(), 800)}`);

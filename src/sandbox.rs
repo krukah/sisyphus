@@ -208,6 +208,9 @@ pub fn run(
 /// qwen3-coder write tool calls out as text that Ollama doesn't parse: 2 real
 /// calls in 5 tries, against 5 in 5 with a blank one. So the system prompt is
 /// blank (an empty one means "default" to pi) and the rules are in `prompt`.
+/// pi's own `edit` takes an array of objects, which qwen3-coder can't express
+/// in its tool-call format (Ollama drops the stream mid-call), so
+/// sandbox/edit.ts replaces it with flat `path`, `oldText`, `newText`.
 /// Output is pi's JSON event stream, cut down to a readable log by
 /// sandbox/events.js, which ends with `SISYPHUS_TOOL_CALLS=<n>`.
 pub fn pi(
@@ -233,6 +236,8 @@ pub fn pi(
         "--offline",
         "--no-approve",
         "--no-extensions",
+        "--extension",
+        "/usr/local/lib/sisyphus/edit.ts",
         "--no-skills",
         "--no-prompt-templates",
         "--no-mcp",
