@@ -1,8 +1,9 @@
 //! The checkpoint. Every state change is written before the work it describes
 //! starts, so a crash, reboot or `launchctl kickstart -k` resumes exactly where
 //! it stopped: the half-done subtask is rolled back to its base commit and
-//! retried, and the interrupted attempt still counts against the limit (so a
-//! subtask that crashes sisyphus can't keep it crashing forever).
+//! retried. The first interrupted attempt of a subtask is free (a restart or
+//! upgrade mid-attempt isn't the model's failure); later ones count against
+//! the limit, so a subtask that crashes sisyphus can't keep it crashing forever.
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -212,11 +213,11 @@ impl Db {
     }
 
     /// Attempts that count against the limit: everything but infrastructure
-    /// failures (Ollama or OrbStack down), including ones a crash interrupted.
+    /// failures (Ollama or OrbStack down) and the first interrupted one.
     pub fn attempts(&self, task: i64, subtask: Option<i64>, kind: &str) -> Result<i64> {
         Ok(self.0.query_row(
-            "SELECT count(*) FROM attempts
-             WHERE task = ?1 AND subtask IS ?2 AND kind = ?3 AND outcome IS NOT 'infra'",
+            "SELECT count(outcome) - count(outcome = 'infra' OR NULL) + max(count(*) - count(outcome) - 1, 0)
+             FROM attempts WHERE task = ?1 AND subtask IS ?2 AND kind = ?3",
             params![task, subtask, kind],
             |r| r.get(0),
         )?)
@@ -335,5 +336,28 @@ impl Db {
             ))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_interruption_is_free() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.sync_tasks("r", &["t".to_string()]).unwrap();
+        let log = Path::new("x.log");
+        let count = || db.attempts(1, None, "plan").unwrap();
+        db.start_attempt(1, None, "plan", log).unwrap(); // interrupted: free
+        assert_eq!(count(), 0);
+        let id = db.start_attempt(1, None, "plan", log).unwrap();
+        db.finish_attempt(id, "infra", None).unwrap();
+        assert_eq!(count(), 0);
+        let id = db.start_attempt(1, None, "plan", log).unwrap();
+        db.finish_attempt(id, "fail", None).unwrap();
+        assert_eq!(count(), 1);
+        db.start_attempt(1, None, "plan", log).unwrap(); // interrupted again: counts
+        assert_eq!(count(), 2);
     }
 }
