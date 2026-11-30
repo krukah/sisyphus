@@ -41,7 +41,11 @@ COPY --chmod=755 check.sh /usr/local/bin/sisyphus-check
 COPY events.js edit.ts /usr/local/lib/sisyphus/
 
 # The crate registry and git checkouts, shared by every run (a volume).
+# The VM is aarch64 Linux on Apple silicon, which has fp16, but rustc's
+# aarch64-linux default doesn't enable it, so inline asm that needs it (gemm-f16,
+# under candle) fails with "instruction requires: fullfp16". macOS enables it.
 ENV CARGO_HOME=/cache/cargo \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+fp16" \
     CARGO_TERM_COLOR=never \
     NO_COLOR=1
 WORKDIR /work

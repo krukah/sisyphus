@@ -293,12 +293,20 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
             let previous = history(&db.errors(task.id, Some(sub.id), "implement")?);
             let prompt =
                 implement_prompt(task, &done, &sub.text, sub.idx, total, previous.as_deref());
+            // A task that asks for a `sorry` to be proved isn't done while the
+            // count is what it was: its last subtask has to bring it down.
+            let below = (sub.idx == total && proves_sorry(&task.text))
+                .then(|| db.base_sorry(task.id))
+                .transpose()?;
             let outcome = implement(
                 cfg,
                 &ws,
                 &name(&sub.idx.to_string()),
                 &prompt,
-                &task.text,
+                Goal {
+                    task: &task.text,
+                    below,
+                },
                 &sub_base,
                 &log,
             )?;
@@ -779,12 +787,20 @@ fn implement_prompt(
     p
 }
 
+/// What an attempt answers to beyond its checks: the task's text (files it
+/// names aren't stray) and, for a task that proves a `sorry`, the count the
+/// result has to get below.
+struct Goal<'a> {
+    task: &'a str,
+    below: Option<i64>,
+}
+
 fn implement(
     cfg: &Config,
     ws: &Path,
     name: &str,
     prompt: &str,
-    task_text: &str,
+    goal: Goal,
     sub_base: &str,
     log: &Path,
 ) -> Result<Outcome> {
@@ -810,10 +826,12 @@ fn implement(
         }
         git::reset(ws, sub_base)?;
     }
-    // The model leaves notes behind (PROOF_SUMMARY.md, solution.md) however
-    // it's told not to. New markdown the task doesn't name isn't the change.
+    // The model leaves notes and scratch files behind (PROOF_SUMMARY.md,
+    // final_proof.lean at the root) however it's told not to. New markdown,
+    // and new files at the top level, that the task doesn't name aren't the change.
     for f in git::untracked(ws)? {
-        if f.ends_with(".md") && !task_text.contains(f.rsplit('/').next().unwrap_or(&f)) {
+        let stray = f.ends_with(".md") || !f.contains('/');
+        if stray && !goal.task.contains(f.rsplit('/').next().unwrap_or(&f)) {
             let _ = fs::remove_file(ws.join(&f));
         }
     }
@@ -838,8 +856,13 @@ fn implement(
         return Ok(Outcome::Fail(why));
     }
     let vlog = log.with_extension("verify.log");
-    let (run, _) = sandbox::verify(cfg, ws, &format!("{name}-verify"), &vlog)?;
+    let (run, sorry) = sandbox::verify(cfg, ws, &format!("{name}-verify"), &vlog)?;
     Ok(match run {
+        Run::Exited(0) if goal.below.is_some_and(|base| sorry >= base) => Outcome::Fail(format!(
+            "it builds, but the `sorry` the task is about is still there ({sorry} `sorry` \
+             warnings, {} at the start). Replace it with a real proof.",
+            goal.below.unwrap_or_default()
+        )),
         Run::Infra => Outcome::Infra,
         Run::TimedOut => Outcome::Fail(format!(
             "verification timed out after {} min",
@@ -849,6 +872,13 @@ fn implement(
         Run::Exited(0) => Outcome::Pass,
         Run::Exited(_) => Outcome::Fail(feedback(&vlog, ws)),
     })
+}
+
+/// "Prove the `x` sorry", "Prove `foo` in Bar.lean": a task whose point is to
+/// replace a `sorry`.
+fn proves_sorry(task: &str) -> bool {
+    let t = task.to_lowercase();
+    t.starts_with("prove") || words(&t).any(|w| w == "sorry")
 }
 
 /// Reject the ways to make a check pass by moving the goalposts: editing the
@@ -1222,6 +1252,17 @@ mod tests {
             in_scope(vec![plan[1].clone()], task, src),
             vec![task.to_string()]
         );
+    }
+
+    #[test]
+    fn sorry_tasks() {
+        assert!(proves_sorry(
+            "Prove the `game.flip.expected` sorry in X.lean"
+        ));
+        assert!(proves_sorry("Prove `potential_nonneg` in P.lean"));
+        assert!(proves_sorry("Fill in the sorry in Foo.lean"));
+        assert!(!proves_sorry("Add unit tests for bounds.rs"));
+        assert!(!proves_sorry("Remove sorryAx uses"));
     }
 
     #[test]

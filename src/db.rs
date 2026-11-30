@@ -120,6 +120,15 @@ impl Db {
             .optional()?)
     }
 
+    /// Lean `sorry` warnings at the task's base.
+    pub fn base_sorry(&self, task: i64) -> Result<i64> {
+        Ok(self
+            .0
+            .query_row("SELECT sorry FROM tasks WHERE id = ?1", [task], |r| {
+                r.get(0)
+            })?)
+    }
+
     pub fn start_task(&self, id: i64, base: &str, sorry: i64) -> Result<()> {
         self.0.execute(
             "UPDATE tasks SET status = 'planning', base = ?2, sorry = ?3, updated = CURRENT_TIMESTAMP WHERE id = ?1",
