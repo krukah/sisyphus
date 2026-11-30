@@ -58,6 +58,14 @@ pub fn reset(dir: &Path, rev: &str) -> Result<()> {
     Ok(())
 }
 
+/// New, untracked files (not ignored ones).
+pub fn untracked(dir: &Path) -> Result<Vec<String>> {
+    Ok(git(dir, &["ls-files", "--others", "--exclude-standard"])?
+        .lines()
+        .map(str::to_string)
+        .collect())
+}
+
 /// Stage everything and return the diff against `rev`.
 pub fn staged_diff(dir: &Path, rev: &str) -> Result<String> {
     git(dir, &["add", "-A"])?;

@@ -298,6 +298,7 @@ fn run_task(cfg: &Config, db: &Db, task: &Task) -> Result<Ended> {
                 &ws,
                 &name(&sub.idx.to_string()),
                 &prompt,
+                &task.text,
                 &sub_base,
                 &log,
             )?;
@@ -780,6 +781,7 @@ fn implement(
     ws: &Path,
     name: &str,
     prompt: &str,
+    task_text: &str,
     sub_base: &str,
     log: &Path,
 ) -> Result<Outcome> {
@@ -804,6 +806,13 @@ fn implement(
             break;
         }
         git::reset(ws, sub_base)?;
+    }
+    // The model leaves notes behind (PROOF_SUMMARY.md, solution.md) however
+    // it's told not to. New markdown the task doesn't name isn't the change.
+    for f in git::untracked(ws)? {
+        if f.ends_with(".md") && !task_text.contains(f.rsplit('/').next().unwrap_or(&f)) {
+            let _ = fs::remove_file(ws.join(&f));
+        }
     }
     let diff = git::staged_diff(ws, sub_base)?;
     let unchanged = diff.trim().is_empty();
